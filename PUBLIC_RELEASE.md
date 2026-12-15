@@ -54,8 +54,9 @@ Only publish when all of the following are true:
 - `gitleaks` is clean on content and history
 - docs and examples contain placeholders only
 - the release is being made from a healthy Git clone
-- backend deploys from the checked-in `cloudbuild.yaml` and `Dockerfile`, not from an implicit Cloud Run source-build path
-- Cloud Run production keeps `FRONTEND_PUBLIC_URL` and `FRONTEND_ALLOWED_ORIGINS` set to the published GitHub Pages values
-- Cloud Run production keeps `AUTH_TEST_MODE=false` and `ALLOW_LOCAL_DEV_AUTH=false`
-- Cloud Run production publishes runtime metadata (`APP_COMMIT_SHA`, `APP_RELEASE_SHA`) and can be checked with `GET /api/meta/runtime`
+- the production backend runs in VPS mode (long polling, see `SETUP.md` section 25); the Cloud Run mode is kept as an alternative and is not the production path
+- the backend image is built from the checked-in `Dockerfile`; in Cloud Run mode, deploys go through the checked-in `cloudbuild.yaml`, never through an implicit Cloud Run source-build path
+- production keeps `FRONTEND_PUBLIC_URL` and `FRONTEND_ALLOWED_ORIGINS` set to the published GitHub Pages values
+- production keeps `AUTH_TEST_MODE=false` and `ALLOW_LOCAL_DEV_AUTH=false`
+- production publishes runtime metadata (`APP_COMMIT_SHA`, `APP_RELEASE_SHA`) and can be checked with `GET /api/meta/runtime`
 - the productive backend contract does not publish legacy `/auth/*` routes

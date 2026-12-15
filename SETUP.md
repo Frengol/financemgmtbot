@@ -1,12 +1,14 @@
 # Setup completo para usar o FinanceMgmtBot
 
-Este guia ensina uma pessoa sem familiaridade com deploy a criar a propria instancia do FinanceMgmtBot usando a arquitetura atual do projeto:
+Este guia ensina uma pessoa sem familiaridade com deploy a criar a propria instancia do FinanceMgmtBot no modo Cloud Run:
 
 - Telegram para conversar com o bot.
 - Supabase para banco de dados e login do painel.
 - Google Cloud Run para rodar o backend Python.
 - GitHub Pages para publicar o painel web.
 - GitHub Actions para publicar o frontend e chamar a rotina diaria de despesas recorrentes.
+
+O projeto tambem roda no modo VPS (long polling, sem webhook publico; secao 25), que e o modo da instancia de producao mantida pelo autor. As secoes 1 a 24 descrevem o modo Cloud Run.
 
 Importante: este documento usa apenas valores de exemplo. Nunca cole tokens reais, chaves privadas, `service_role`, JWTs ou dados financeiros em arquivos versionados, issues, prints publicos ou logs.
 
