@@ -335,8 +335,10 @@ async def processar_texto_com_llm(texto_usuario, *, source_update_id=None, worke
     - "valor_exato": preencha quando o usuário citar um valor, inclusive 0. Deixe null se ele não citar valor.
     - "tipo_transacao": "saida" para gastos/despesas, "entrada" para ganhos/receitas, null se não ficar claro. Ele só restringe a busca e sozinho não identifica um registro.
     - "escopo": "um" quando o usuário fala de um único registro; "varios" SOMENTE se ele pedir claramente para apagar mais de um. Na dúvida, use "um".
+    - "ultimo": true quando o usuário pedir o último registro, gasto ou lançamento ("apaga o último registro", "exclui o que acabei de lançar"); o sistema localiza o lançamento mais recente. Caso contrário, false. Pode vir junto de outros filtros ("o último gasto do Nubank").
     - "pedido_incompleto": true se o usuário pedir para apagar mas não der informação suficiente para identificar o registro (por exemplo "apague aquele gasto", "apague tudo", "exclua"); caso contrário, false. Nunca herde filtros de mensagens anteriores.
-    - Fragmento isolado de correção ou seleção, como "só o de hoje", "esse mesmo" ou "o de ontem", mesmo sem o verbo excluir, é intenção "excluir" com "pedido_incompleto": true, para o sistema pedir a identificação de novo. Não registre, não consulte e não use mensagens anteriores para completar o pedido.
+    - Pedido com verbo de exclusão e um critério é completo. Exemplos: "apaga o registro de hoje" → "data": "{hoje_bsb.strftime("%Y-%m-%d")}", "pedido_incompleto": false; "apaga o último registro" → "ultimo": true, "pedido_incompleto": false.
+    - Fragmento isolado de correção ou seleção, sem verbo de exclusão, como "só o de hoje", "esse mesmo" ou "o de ontem", é intenção "excluir" com "pedido_incompleto": true, para o sistema pedir a identificação de novo. Não registre, não consulte e não use mensagens anteriores para completar o pedido.
     </regras_de_exclusao>
 
     <regras_de_categoria_estrita_anti_alucinacao>
@@ -399,6 +401,7 @@ async def processar_texto_com_llm(texto_usuario, *, source_update_id=None, worke
          "valor_exato": float, "metodo_pagamento": "...",
          "tipo_transacao": "entrada" | "saida" | null,
          "escopo": "um" | "varios",
+         "ultimo": true | false,
          "pedido_incompleto": true | false
       }}
     }}

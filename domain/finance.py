@@ -594,6 +594,8 @@ class DeleteFilters:
     metodo_pagamento: str | None = None
     tipo_transacao: str | None = None
     escopo: str = "um"
+    # "Último lançamento": every row written by the most recent matching message.
+    ultimo: bool = False
 
 
 @dataclass(frozen=True)
@@ -604,6 +606,16 @@ class DeleteRefusal:
 
 
 _UNSET = object()
+# Stems of the delete verbs (apagar, excluir, deletar, remover) as the start of a word,
+# matched on accent-free lowercase text. A bare fragment such as "só o de hoje" has none.
+_DELETE_VERB = re.compile(r"\b(apag|exclu|delet|remov)")
+
+
+def has_explicit_delete_verb(text: Any) -> bool:
+    """True when the user's own text (typed or transcribed) explicitly asks to delete."""
+    if not isinstance(text, str):
+        return False
+    return bool(_DELETE_VERB.search(normalize_lookup(text)))
 
 
 def _informed(value: Any):
@@ -687,8 +699,13 @@ def _delete_period(raw: dict[str, Any]):
     return None, None, None
 
 
-def normalize_delete_request(raw: Any):
+def normalize_delete_request(raw: Any, *, explicit_delete: bool = False):
     """Strict, deterministic normalizer for deletion requests only.
+
+    The AI's `pedido_incompleto` flag refuses the request, except when the user's text
+    has an explicit delete verb (`explicit_delete`, see `has_explicit_delete_verb`) and
+    the filters carry at least one identifying criterion: then the backend decides from
+    the filters, not from the flag. A bare fragment ("só o de hoje") stays refused.
 
     Every informed field must normalize; one that does not is refused instead of
     dropped, because a dropped filter would widen what gets deleted. A request needs
@@ -700,7 +717,8 @@ def normalize_delete_request(raw: Any):
     """
     if not isinstance(raw, dict):
         return DeleteRefusal("sem_criterio")
-    if raw.get("pedido_incompleto") is True:
+    flagged_incomplete = raw.get("pedido_incompleto") is True
+    if flagged_incomplete and not explicit_delete:
         return DeleteRefusal("pedido_incompleto")
 
     amount = None
@@ -750,9 +768,11 @@ def normalize_delete_request(raw: Any):
     scope = raw_scope.strip().lower() if isinstance(raw_scope, str) else ""
     scope = scope if scope in DELETE_SCOPES else "um"
 
+    latest = raw.get("ultimo") is True
+
     identifying = (amount, day, date_from, category, nature, texts["conta"], texts["metodo_pagamento"])
-    if all(value is None for value in identifying):
-        return DeleteRefusal("sem_criterio")
+    if all(value is None for value in identifying) and not latest:
+        return DeleteRefusal("pedido_incompleto" if flagged_incomplete else "sem_criterio")
 
     return DeleteFilters(
         valor_exato=amount,
@@ -765,6 +785,7 @@ def normalize_delete_request(raw: Any):
         metodo_pagamento=texts["metodo_pagamento"],
         tipo_transacao=transaction_type,
         escopo=scope,
+        ultimo=latest,
     )
 
 

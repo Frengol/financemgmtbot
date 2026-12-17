@@ -61,7 +61,7 @@ class FakeTable:
         self.rows = db.tables.setdefault(name, [])
         self.calls = []
         self._filters = []
-        self._order = None
+        self._order = []
         self._range = None
         self._action = "select"
         self._payload = None
@@ -112,7 +112,8 @@ class FakeTable:
         return self._rec("in_", column, list(values))
 
     def order(self, column, desc=False):
-        self._order = (column, desc)
+        # PostgREST combines chained orders into one `order=a.desc,b.desc` parameter.
+        self._order.append((column, desc))
         return self._rec("order", column, desc)
 
     def range(self, start, end):
@@ -169,8 +170,8 @@ class FakeTable:
             for row in matched:
                 self.rows.remove(row)
             return MagicMock(data=[dict(r) for r in matched])
-        if self._order:
-            matched.sort(key=lambda r: r[self._order[0]], reverse=self._order[1])
+        for column, desc in reversed(self._order):
+            matched.sort(key=lambda r, c=column: r[c], reverse=desc)
         if self._range:
             matched = matched[self._range[0]:self._range[1] + 1]
         return MagicMock(data=[dict(r) for r in matched])
@@ -434,6 +435,62 @@ class TestNormalizeDeleteRequest:
 
 
 # --------------------------------------------------------------------------
+# Pedido explícito ("apaga o registro de hoje") e "último lançamento"
+# --------------------------------------------------------------------------
+class TestPedidoExplicitoEUltimo:
+    def test_explicit_delete_with_a_day_proceeds_even_if_the_ai_flags_incomplete(self):
+        result = finance.normalize_delete_request({"pedido_incompleto": True, "data": TODAY_ISO}, explicit_delete=True)
+        assert isinstance(result, finance.DeleteFilters) and result.data == TODAY_ISO
+
+    def test_without_explicit_delete_the_flag_still_refuses(self):
+        assert finance.normalize_delete_request({"pedido_incompleto": True, "data": TODAY_ISO}).reason == "pedido_incompleto"
+
+    @pytest.mark.parametrize("raw", [{"pedido_incompleto": True}, {"pedido_incompleto": True, "tipo_transacao": "saida"}])
+    def test_explicit_delete_without_identifying_criterion_stays_incomplete(self, raw):
+        assert finance.normalize_delete_request(raw, explicit_delete=True).reason == "pedido_incompleto"
+
+    def test_explicit_delete_does_not_rescue_an_invalid_field(self):
+        result = finance.normalize_delete_request({"pedido_incompleto": True, "data": "hoje"}, explicit_delete=True)
+        assert isinstance(result, finance.DeleteRefusal) and result.reason == "data_invalida"
+
+    def test_latest_is_an_identifying_criterion(self):
+        filters = _normalized({"ultimo": True})
+        assert filters.ultimo is True and filters.data is None and filters.valor_exato is None
+
+    def test_latest_combines_with_other_filters(self):
+        filters = _normalized({"ultimo": True, "conta": "Nubank", "tipo_transacao": "saida"})
+        assert filters.ultimo is True and filters.conta == "Nubank" and filters.tipo_transacao == "saida"
+
+    @pytest.mark.parametrize("flag", ["true", 1, "sim", None, False])
+    def test_only_boolean_true_selects_the_latest(self, flag):
+        assert _refused({"ultimo": flag}) == "sem_criterio"
+        assert _normalized({"ultimo": flag, "valor_exato": 5}).ultimo is False
+
+    def test_latest_with_explicit_delete_proceeds_even_if_flagged_incomplete(self):
+        result = finance.normalize_delete_request({"pedido_incompleto": True, "ultimo": True}, explicit_delete=True)
+        assert isinstance(result, finance.DeleteFilters) and result.ultimo is True
+
+
+class TestExplicitDeleteVerb:
+    @pytest.mark.parametrize(
+        "text",
+        ["Apaga o registro de hoje", "apagar o último registro", "Apague o gasto de ontem.", "exclua o lançamento",
+         "EXCLUIR o último", "deleta o de 50 reais", "Remove o gasto do Nubank", "remova o último registro",
+         "Por favor, apagá-lo"],
+    )
+    def test_delete_verbs_are_recognized(self, text):
+        assert finance.has_explicit_delete_verb(text) is True
+
+    @pytest.mark.parametrize(
+        "text",
+        ["só o de hoje", "esse mesmo", "o de ontem", "paguei 10 no mercado", "quanto gastei hoje", "pagamento no pix",
+         "", None, 42],
+    )
+    def test_fragments_and_other_messages_are_not_explicit_deletes(self, text):
+        assert finance.has_explicit_delete_verb(text) is False
+
+
+# --------------------------------------------------------------------------
 # CA1 / CA2: busca completa no repositório
 # --------------------------------------------------------------------------
 def _calls(table, name):
@@ -602,6 +659,73 @@ class TestApagarRegistrosPorIds:
         assert env.db.transaction_deletes() == [] and len(env.db.transactions) == 1
 
 
+def _launch(db, created_at, source_update_id, count, **overrides):
+    """`count` linhas gravadas pela mesma mensagem (parcelas ou itens de cupom)."""
+    return [
+        db.add(created_at=created_at, source_update_id=source_update_id, **overrides)
+        for _ in range(count)
+    ]
+
+
+class TestBuscarUltimoLancamento:
+    def test_latest_launch_includes_every_row_of_the_same_message(self, env):
+        _launch(env.db, "2026-11-11T10:00:00+00:00", 700, 3)
+        latest = _launch(env.db, "2026-11-11T11:00:00+00:00", 701, 10)
+        env.db.add(created_at="2026-11-11T09:00:00+00:00", source_update_id=None)
+        rows = db_repository.buscar_ultimo_lancamento(_normalized({"ultimo": True}))
+        assert [r["id"] for r in rows] == [r["id"] for r in latest]
+
+    def test_creation_time_wins_over_the_record_date(self, env):
+        older_insert = env.db.add(data="2026-12-01", created_at="2026-11-11T08:00:00+00:00", source_update_id=800)
+        newer_insert = env.db.add(data="2026-01-05", created_at="2026-11-11T12:00:00+00:00", source_update_id=801)
+        rows = db_repository.buscar_ultimo_lancamento(_normalized({"ultimo": True}))
+        assert [r["id"] for r in rows] == [newer_insert["id"]] and older_insert in env.db.transactions
+
+    def test_row_without_source_message_stands_alone(self, env):
+        _launch(env.db, "2026-11-11T10:00:00+00:00", 702, 2)
+        legacy = env.db.add(created_at="2026-11-11T11:00:00+00:00", source_update_id=None)
+        env.db.add(created_at="2026-11-10T11:00:00+00:00", source_update_id=None)
+        rows = db_repository.buscar_ultimo_lancamento(_normalized({"ultimo": True}))
+        assert [r["id"] for r in rows] == [legacy["id"]]
+
+    def test_other_filters_select_the_latest_matching_launch_and_restrict_it(self, env):
+        nubank = _launch(env.db, "2026-11-11T10:00:00+00:00", 703, 2, conta="Nubank")
+        _launch(env.db, "2026-11-11T11:00:00+00:00", 704, 2, conta="Itaú")
+        mixed = env.db.add(created_at="2026-11-11T10:00:00+00:00", source_update_id=703, conta="Itaú")
+        rows = db_repository.buscar_ultimo_lancamento(_normalized({"ultimo": True, "conta": "Nubank"}))
+        assert [r["id"] for r in rows] == [r["id"] for r in nubank]
+        assert mixed["id"] not in [r["id"] for r in rows]
+
+    def test_same_creation_time_is_broken_by_the_highest_id(self, env):
+        first = env.db.add(created_at="2026-11-11T10:00:00+00:00", source_update_id=None)
+        second = env.db.add(created_at="2026-11-11T10:00:00+00:00", source_update_id=None)
+        rows = db_repository.buscar_ultimo_lancamento(_normalized({"ultimo": True}))
+        assert [r["id"] for r in rows] == [second["id"]] and first["id"] != second["id"]
+
+    def test_empty_base_returns_nothing(self, env):
+        assert db_repository.buscar_ultimo_lancamento(_normalized({"ultimo": True})) == []
+
+    def test_query_orders_by_creation_then_id_and_reads_one_row(self, env):
+        env.db.add(created_at="2026-11-11T10:00:00+00:00", source_update_id=None)
+        db_repository.buscar_ultimo_lancamento(_normalized({"ultimo": True}))
+        first_query = [entry for entry in env.db.log if entry[0] == env.db.transactions_name]
+        orders = [args for table, name, args in first_query if name == "order"]
+        assert orders[:2] == [("created_at", True), ("id", True)]
+        assert ("limit", (1,)) in [(name, args) for table, name, args in first_query]
+
+    @pytest.mark.parametrize("bad", [None, "x", [None], [{"id": None}], [{"id": True}]])
+    def test_malformed_response_fails_loudly(self, bad):
+        table = MagicMock()
+        chain = table.select.return_value
+        chain.order.return_value = chain
+        chain.limit.return_value = chain
+        chain.execute.return_value = MagicMock(data=bad)
+        fake = MagicMock()
+        fake.table.return_value = table
+        with patch.object(db_repository, "supabase", fake), pytest.raises(RuntimeError):
+            db_repository.buscar_ultimo_lancamento(_normalized({"ultimo": True}))
+
+
 # --------------------------------------------------------------------------
 # CA5: prévia
 # --------------------------------------------------------------------------
@@ -758,6 +882,14 @@ class TestFormatarPreviaExclusao:
     def test_empty_selection_has_no_confirmation_text(self):
         text = core_logic.formatar_previa_exclusao(_normalized({"valor_exato": 0}), [])
         assert "Nenhum registro" in text and "Confirmar" not in text
+
+    def test_latest_launch_criterion_is_shown(self):
+        text = core_logic.formatar_previa_exclusao(_normalized({"ultimo": True}), [_record(1), _record(2)])
+        assert "último lançamento" in text and "Encontrei 2 registros" in text
+
+    def test_regular_preview_does_not_mention_latest(self):
+        text = core_logic.formatar_previa_exclusao(_normalized({"valor_exato": 0}), [_record(1)])
+        assert "último lançamento" not in text
 
     def test_old_report_is_untouched(self):
         text = core_logic.formatar_relatorio_exclusao([{"data": TODAY_ISO, "valor": 1.0, "natureza": "Lazer", "categoria": "Viagens", "descricao": "x", "metodo_pagamento": "Pix", "conta": "Nubank"}])
@@ -986,6 +1118,148 @@ class TestFluxoExclusao:
 
 
 # --------------------------------------------------------------------------
+# Áudio/texto: "apaga o registro de hoje", "apaga o último registro" e progresso
+# --------------------------------------------------------------------------
+PROGRESS_ID = 77
+
+
+async def _process(update, llm_result, *, transcript=None, progress_message_id=None, stage_callback=None):
+    llm = AsyncMock(return_value=llm_result)
+    patches = [
+        patch.object(handlers, "processar_texto_com_llm", llm),
+        patch.object(handlers, "allow_request", return_value=True),
+        patch.object(handlers, "_resume_existing_effect", AsyncMock(return_value=False)),
+        patch.object(handlers, "enviar_acao_telegram", AsyncMock()),
+        patch.object(handlers, "baixar_arquivo_telegram", AsyncMock(return_value=b"audio-sintetico")),
+        patch.object(handlers, "transcrever_audio", AsyncMock(return_value=transcript)),
+    ]
+    for p in patches:
+        p.start()
+    try:
+        await handlers.processar_update_assincrono(
+            update,
+            source_update_id=update["update_id"],
+            progress_message_id=progress_message_id,
+            stage_callback=stage_callback,
+        )
+    finally:
+        for p in reversed(patches):
+            p.stop()
+    return llm
+
+
+def _voice(update_id):
+    return {"update_id": update_id, "message": {"chat": {"id": CHAT}, "from": {"id": USER}, "voice": {"file_id": "f"}}}
+
+
+def _text(update_id, text):
+    return {"update_id": update_id, "message": {"chat": {"id": CHAT}, "from": {"id": USER}, "text": text}}
+
+
+class TestPedidosPorAudioETexto:
+    @pytest.mark.asyncio
+    async def test_voice_delete_of_today_shows_preview_in_the_progress_message(self, env):
+        today = env.db.add(data=TODAY_ISO)
+        env.db.add(data=YESTERDAY_ISO)
+        # resposta de IA simulada: o modelo marcou incompleto mesmo com a data (caso real de 10/12)
+        simulated = {"intencao": "excluir", "filtros_exclusao": {"pedido_incompleto": True, "data": TODAY_ISO}}
+
+        llm = await _process(_voice(6000), simulated, transcript="Apaga o registro de hoje.")
+
+        assert llm.await_args.args == ("Apaga o registro de hoje.",)
+        assert env.sent_texts() == ["⏳ *Ouvindo...*"]
+        preview = env.edited_texts()[-1]
+        assert "EXCLUSÃO DE DADOS" in preview and TODAY_ISO in preview
+        markup = env.edit.await_args.args[3]
+        assert [b["callback_data"] for row in markup["inline_keyboard"] for b in row][0].startswith("confirmdel_")
+        assert env.stored_ids() == [today["id"]]
+        assert env.db.transaction_deletes() == []
+
+    @pytest.mark.asyncio
+    async def test_voice_delete_latest_shows_the_whole_launch_and_confirm_deletes_it(self, env):
+        env.db.add(created_at="2026-11-10T10:00:00+00:00", source_update_id=600)
+        parcels = _launch(env.db, "2026-11-11T10:00:00+00:00", 601, 10)
+        simulated = {"intencao": "excluir", "filtros_exclusao": {"ultimo": True, "escopo": "um"}}
+
+        await _process(_voice(6001), simulated, transcript="apagar o último registro")
+
+        preview = env.edited_texts()[-1]
+        assert "último lançamento" in preview and "Encontrei 10 registros" in preview
+        assert env.stored_ids() == [r["id"] for r in parcels]
+        pending_id = env.db.pending[-1]["id"]
+        await env.callback(f"confirmdel_{pending_id}", update_id=6002)
+        assert [r["source_update_id"] for r in env.db.transactions] == [600]
+
+    @pytest.mark.asyncio
+    async def test_voice_refusal_replaces_the_progress_message(self, env):
+        env.db.add()
+        simulated = {"intencao": "excluir", "filtros_exclusao": {"pedido_incompleto": True}}
+        with patch.object(handlers.logger, "info") as info:
+            await _process(_voice(6003), simulated, transcript="apaga aquele gasto")
+        assert env.sent_texts() == ["⏳ *Ouvindo...*"]
+        assert "identifi" in env.edited_texts()[-1]
+        assert env.db.transaction_selects() == [] and env.db.pending == []
+        refusals = [c.args[0] for c in info.call_args_list if isinstance(c.args[0], dict) and c.args[0].get("event") == "delete_refused"]
+        assert refusals == [{"event": "delete_refused", "reason": "pedido_incompleto", "update_id": 6003}]
+
+    @pytest.mark.asyncio
+    async def test_text_delete_of_today_uses_the_existing_progress_and_stage(self, env):
+        env.db.add(data=TODAY_ISO)
+        stage = AsyncMock()
+        simulated = {"intencao": "excluir", "filtros_exclusao": {"pedido_incompleto": True, "data": TODAY_ISO}}
+
+        await _process(_text(6004, "Apaga o registro de hoje"), simulated, progress_message_id=PROGRESS_ID, stage_callback=stage)
+
+        assert env.send.await_count == 0
+        assert env.edit.await_args.args[1] == PROGRESS_ID and "EXCLUSÃO DE DADOS" in env.edit.await_args.args[2]
+        assert ("telegram_delivery", PROGRESS_ID) in [c.args for c in stage.await_args_list]
+
+    @pytest.mark.asyncio
+    async def test_fragment_without_verb_is_still_refused(self, env):
+        env.db.add(data=TODAY_ISO)
+        simulated = {"intencao": "excluir", "filtros_exclusao": {"pedido_incompleto": True, "data": TODAY_ISO}}
+        await _process(_voice(6005), simulated, transcript="só o de hoje")
+        assert "identifi" in env.edited_texts()[-1]
+        assert env.db.transaction_selects() == [] and env.db.pending == []
+
+    @pytest.mark.asyncio
+    async def test_many_records_today_ask_for_another_criterion_in_the_progress_message(self, env):
+        env.db.add(data=TODAY_ISO)
+        env.db.add(data=TODAY_ISO)
+        simulated = {"intencao": "excluir", "filtros_exclusao": {"data": TODAY_ISO, "escopo": "um"}}
+        await _process(_voice(6006), simulated, transcript="apaga o registro de hoje")
+        assert "Encontrei 2 registros" in env.edited_texts()[-1] and "Nada foi apagado" in env.edited_texts()[-1]
+        assert env.db.pending == []
+
+    @pytest.mark.asyncio
+    async def test_receipt_text_never_counts_as_an_explicit_delete(self, env):
+        env.db.add(data=TODAY_ISO)
+        simulated = {"intencao": "excluir", "filtros_exclusao": {"pedido_incompleto": True, "data": TODAY_ISO}}
+        ocr = AsyncMock(return_value=MagicMock(text="REMOVEDOR DE MANCHAS 12,90\nAPAGADOR 3,50", model="sintetico"))
+        update = {"update_id": 6008, "message": {"chat": {"id": CHAT}, "from": {"id": USER}, "photo": [{"file_id": "p"}]}}
+        with patch.object(handlers, "extrair_tabela_recibo_gemini", ocr):
+            await _process(update, simulated)
+        assert "identifi" in env.edited_texts()[-1]
+        assert env.db.transaction_selects() == [] and env.db.pending == []
+
+    @pytest.mark.asyncio
+    async def test_receipt_caption_with_delete_verb_is_the_users_own_text(self, env):
+        env.db.add(data=TODAY_ISO)
+        simulated = {"intencao": "excluir", "filtros_exclusao": {"pedido_incompleto": True, "data": TODAY_ISO}}
+        ocr = AsyncMock(return_value=MagicMock(text="ARROZ 10,00", model="sintetico"))
+        update = {"update_id": 6009, "message": {"chat": {"id": CHAT}, "from": {"id": USER}, "photo": [{"file_id": "p"}], "caption": "apaga o registro de hoje"}}
+        with patch.object(handlers, "extrair_tabela_recibo_gemini", ocr):
+            await _process(update, simulated)
+        assert "EXCLUSÃO DE DADOS" in env.edited_texts()[-1]
+
+    @pytest.mark.asyncio
+    async def test_latest_with_empty_base_says_nothing_was_found(self, env):
+        simulated = {"intencao": "excluir", "filtros_exclusao": {"ultimo": True}}
+        await _process(_voice(6007), simulated, transcript="apaga o último registro")
+        assert "Não encontrei" in env.edited_texts()[-1] and env.db.pending == []
+
+
+# --------------------------------------------------------------------------
 # CA6: proteções do fluxo de confirmação com o store real (cifrado) e banco fake
 # --------------------------------------------------------------------------
 async def _prepared(env, **overrides):
@@ -1130,6 +1404,45 @@ class TestPromptContract:
 
         assert "só o de hoje" in flat
         fragment_rule = flat[flat.index("só o de hoje") - 400: flat.index("só o de hoje") + 400]
-        assert "sem o verbo excluir" in fragment_rule
+        assert "sem verbo de exclusão" in fragment_rule
         assert '"excluir"' in fragment_rule and "pedido_incompleto" in fragment_rule and "true" in fragment_rule
         assert "não registre" in fragment_rule and "não consulte" in fragment_rule
+
+    @staticmethod
+    async def _prompt_for(text):
+        class Msg:
+            content = json.dumps({"intencao": "excluir"})
+
+        class Choice:
+            message = Msg()
+
+        class Response:
+            choices = [Choice()]
+
+        create = AsyncMock(return_value=Response())
+        fake_client = MagicMock()
+        fake_client.chat.completions.create = create
+        with patch.object(ai_service, "deepseek_client", fake_client), \
+                patch.object(ai_service, "get_brasilia_time", lambda: TODAY):
+            await ai_service.processar_texto_com_llm(text)
+        return create.call_args.kwargs["messages"][0]["content"]
+
+    @pytest.mark.asyncio
+    async def test_latest_launch_is_part_of_the_contract(self):
+        prompt = await self._prompt_for("apagar o último registro")
+        block = prompt[prompt.index('"filtros_exclusao"'):]
+        assert '"ultimo": true | false' in block
+        rules = " ".join(prompt[prompt.index("<regras_de_exclusao>"):prompt.index("</regras_de_exclusao>")].split()).lower()
+        assert '"ultimo"' in rules and "último registro" in rules
+
+    @pytest.mark.asyncio
+    async def test_explicit_requests_are_complete_examples_and_fragment_rule_needs_no_verb(self):
+        prompt = await self._prompt_for("Apaga o registro de hoje")
+        rules = " ".join(prompt[prompt.index("<regras_de_exclusao>"):prompt.index("</regras_de_exclusao>")].split()).lower()
+        examples = rules[rules.index("exemplos:"):]
+        today_example = examples[examples.index("apaga o registro de hoje"):][:200]
+        assert f'"data": "{TODAY_ISO}"' in today_example and '"pedido_incompleto": false' in today_example
+        latest_example = examples[examples.index("apaga o último registro"):][:200]
+        assert '"ultimo": true' in latest_example and '"pedido_incompleto": false' in latest_example
+        fragment_rule = rules[rules.index("só o de hoje") - 400: rules.index("só o de hoje") + 400]
+        assert "sem verbo de exclusão" in fragment_rule

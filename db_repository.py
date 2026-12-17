@@ -7,6 +7,7 @@ from utils import get_brasilia_time
 DUPLICATE_LOOKUP_PAGE_SIZE = 500
 DELETE_BATCH_SIZE = 200
 DELETE_CANDIDATE_FIELDS = "id, data, valor, natureza, categoria, descricao, metodo_pagamento, conta"
+DELETE_LATEST_FIELDS = f"{DELETE_CANDIDATE_FIELDS}, created_at, source_update_id"
 
 
 def _payload_fields_summary(payloads):
@@ -89,8 +90,10 @@ def _id_sort_key(value):
     return (0, value, "") if isinstance(value, int) else (1, 0, value)
 
 
-def buscar_candidatos_exclusao(filters):
+def buscar_candidatos_exclusao(filters, *, source_update_id=None):
     """Every record matching the deletion filters, unique and ordered by id.
+
+    `source_update_id` restricts the set to the rows written by that one message.
 
     Pages through the whole result (stable `order id` + `range`) so the API row limit
     can never hide candidates: the preview count and the frozen ids stay faithful.
@@ -99,9 +102,11 @@ def buscar_candidatos_exclusao(filters):
     found = {}
     start = 0
     while True:
-        query = supabase.table(TRANSACTIONS_TABLE).select(DELETE_CANDIDATE_FIELDS)
+        query = _aplicar_filtros_exclusao(supabase.table(TRANSACTIONS_TABLE).select(DELETE_CANDIDATE_FIELDS), filters)
+        if source_update_id is not None:
+            query = query.eq("source_update_id", source_update_id)
         response = (
-            _aplicar_filtros_exclusao(query, filters)
+            query
             .order("id", desc=False)
             .range(start, start + DUPLICATE_LOOKUP_PAGE_SIZE - 1)
             .execute()
@@ -116,6 +121,36 @@ def buscar_candidatos_exclusao(filters):
         if len(page) < DUPLICATE_LOOKUP_PAGE_SIZE:
             return [found[record_id] for record_id in sorted(found, key=_id_sort_key)]
         start += DUPLICATE_LOOKUP_PAGE_SIZE
+
+
+def buscar_ultimo_lancamento(filters):
+    """Rows of the most recently created launch matching the filters (AND), ordered by id.
+
+    A launch is everything one Telegram message wrote (all installments, a whole
+    receipt), grouped by `source_update_id`. Rows without it (admin panel, recurring,
+    legacy) stand alone. Ties on `created_at` are broken by the highest id. Any failure
+    or malformed answer propagates; "could not check" is never "no match".
+    """
+    query = supabase.table(TRANSACTIONS_TABLE).select(DELETE_LATEST_FIELDS)
+    response = (
+        _aplicar_filtros_exclusao(query, filters)
+        .order("created_at", desc=True)
+        .order("id", desc=True)
+        .limit(1)
+        .execute()
+    )
+    page = getattr(response, "data", None)
+    if not isinstance(page, list):
+        raise RuntimeError("Latest launch lookup is unavailable.")
+    if not page:
+        return []
+    latest = page[0]
+    if not isinstance(latest, dict) or not _valid_record_id(latest.get("id")):
+        raise RuntimeError("Latest launch lookup returned an unreadable record.")
+    source_update_id = latest.get("source_update_id")
+    if source_update_id is None:
+        return [latest]
+    return buscar_candidatos_exclusao(filters, source_update_id=source_update_id)
 
 
 def normalizar_ids_exclusao(ids):

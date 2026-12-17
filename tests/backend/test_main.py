@@ -1237,7 +1237,15 @@ class TestProcessarUpdateAssincrono:
         with patch("handlers.processar_texto_com_llm", AsyncMock(return_value=llm_response)):
             with patch("handlers.iniciar_fluxo_exclusao", AsyncMock()) as mock_excl:
                 await handlers.processar_update_assincrono(update)
-                mock_excl.assert_called_once_with(123, {"valor_exato": 50.0, "categoria": "Mercado"})
+                mock_excl.assert_called_once_with(
+                    123,
+                    {"valor_exato": 50.0, "categoria": "Mercado"},
+                    origin_user_id=None,
+                    explicit_delete=True,
+                    progress_message_id=None,
+                    stage_callback=None,
+                    source_update_id=1003,
+                )
 
     @pytest.mark.asyncio
     async def test_intent_unknown_raises(self, mock_http_client):

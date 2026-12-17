@@ -181,6 +181,8 @@ def _delete_filter_lines(filters):
             else "↕️ sem filtro de tipo"
         ),
     ]
+    if getattr(filters, "ultimo", False):
+        rows.insert(0, "🕘 Critério: último lançamento (tudo o que entrou na mesma mensagem)")
     return [f"▫️ {row}" for row in rows]
 
 

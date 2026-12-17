@@ -17,6 +17,7 @@ from core_logic import (
 from db_repository import (
     apagar_registros_por_ids,
     buscar_candidatos_exclusao,
+    buscar_ultimo_lancamento,
     consultar_no_banco,
     find_matching_expense,
     gravar_lote_no_banco_com_registros,
@@ -45,6 +46,7 @@ from domain.finance import (
     REGISTER_AMOUNT_REQUIRED_MESSAGE,
     DeleteRefusal,
     DomainValidationError,
+    has_explicit_delete_verb,
     normalize_delete_request,
     normalize_receipt_payload,
     normalize_register_payload,
@@ -583,20 +585,35 @@ async def _resume_existing_effect(chat_id, source_update_id, progress_message_id
     return True
 
 
-async def iniciar_fluxo_exclusao(chat_id, filtros_exclusao, origin_user_id=None):
-    filters = normalize_delete_request(filtros_exclusao)
+async def iniciar_fluxo_exclusao(
+    chat_id,
+    filtros_exclusao,
+    origin_user_id=None,
+    *,
+    explicit_delete=False,
+    progress_message_id=None,
+    stage_callback=None,
+    source_update_id=None,
+):
+    """Delete preview with confirmation; every answer replaces the progress message, if any."""
+
+    async def deliver(text, reply_markup=None):
+        await _deliver_final_message(chat_id, progress_message_id, text, reply_markup, stage_callback)
+
+    filters = normalize_delete_request(filtros_exclusao, explicit_delete=explicit_delete)
     if isinstance(filters, DeleteRefusal):
-        await enviar_mensagem_telegram(chat_id, DELETE_REFUSAL_MESSAGES.get(filters.reason, DELETE_REFUSAL_FALLBACK))
+        logger.info({"event": "delete_refused", "reason": filters.reason, "update_id": source_update_id})
+        await deliver(DELETE_REFUSAL_MESSAGES.get(filters.reason, DELETE_REFUSAL_FALLBACK))
         return
 
-    registros = buscar_candidatos_exclusao(filters)
+    registros = buscar_ultimo_lancamento(filters) if filters.ultimo else buscar_candidatos_exclusao(filters)
     if not registros:
-        await enviar_mensagem_telegram(chat_id, "🔎 Não encontrei nenhum gasto com essas características para apagar.")
+        await deliver("🔎 Não encontrei nenhum gasto com essas características para apagar.")
         return
 
-    if filters.escopo == "um" and len(registros) > 1:
-        await enviar_mensagem_telegram(
-            chat_id,
+    # A launch (all installments, a whole receipt) is one thing to the user, even with many rows.
+    if filters.escopo == "um" and not filters.ultimo and len(registros) > 1:
+        await deliver(
             f"🔎 Encontrei {len(registros)} registros com essas características, e você pediu para apagar um só. "
             "Informe outro critério (data, valor, conta, categoria ou método de pagamento) para eu identificar qual. "
             "Nada foi apagado.",
@@ -616,7 +633,7 @@ async def iniciar_fluxo_exclusao(chat_id, filtros_exclusao, origin_user_id=None)
             [{"text": "❌ Cancelar", "callback_data": f"cancelar_{cache_record['id']}"}],
         ]
     }
-    await enviar_mensagem_telegram(chat_id, formatar_previa_exclusao(filters, registros), teclado)
+    await deliver(formatar_previa_exclusao(filters, registros), teclado)
 
 
 async def processar_update_assincrono(
@@ -1107,11 +1124,18 @@ async def processar_update_assincrono(
             await _deliver_final_message(chat_id, progress_message_id, msg, stage_callback=stage_callback)
 
         elif intencao == "excluir":
-            filtros_exc = analise_ia.get("filtros_exclusao", {})
-            if origin_user_id is None:
-                await iniciar_fluxo_exclusao(chat_id, filtros_exc)
-            else:
-                await iniciar_fluxo_exclusao(chat_id, filtros_exc, origin_user_id=origin_user_id)
+            await iniciar_fluxo_exclusao(
+                chat_id,
+                analise_ia.get("filtros_exclusao", {}),
+                origin_user_id=origin_user_id,
+                # Only the user's own words count: typed text, transcription or photo caption, never OCR.
+                explicit_delete=has_explicit_delete_verb(
+                    message.get("caption", "") if "photo" in message else texto_analise
+                ),
+                progress_message_id=progress_message_id,
+                stage_callback=stage_callback,
+                source_update_id=source_update_id,
+            )
 
         else:
             raise Exception("Intenção não reconhecida.")
