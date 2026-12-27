@@ -136,14 +136,15 @@ def test_manual_dependency_security_contract_avoids_automated_pr_flood():
     assert "node-version: \"20.20.1\"" in ci_workflow
     assert "node-version: \"20.20.1\"" in deploy_workflow
     assert "npm audit --audit-level=low" in ci_workflow
-    assert package_json["dependencies"]["react-router-dom"] == "^7.18.2"
+    assert package_json["dependencies"]["react-router-dom"] == "^7.18.5"
 
-    assert dev_dependencies["vite"] == "^8.1.0"
+    assert dev_dependencies["vite"] == "^8.1.7"
     assert dev_dependencies["@vitejs/plugin-react"] == "^6.0.3"
-    assert dev_dependencies["vitest"] == "4.1.11"
-    assert dev_dependencies["@vitest/coverage-v8"] == "4.1.11"
+    assert dev_dependencies["vitest"] == "4.1.12"
+    assert dev_dependencies["@vitest/coverage-v8"] == "4.1.12"
     assert dev_dependencies["postcss"] == "^8.5.26"
     assert dev_dependencies["jsdom"] == "^29.1.1"
+    assert dev_dependencies["@playwright/test"] == "^1.61.1"
 
     assert overrides["anymatch"]["picomatch"] == "^2.3.2"
     assert overrides["micromatch"]["picomatch"] == "^2.3.2"
